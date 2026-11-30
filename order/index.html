@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Order</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -392,7 +392,7 @@
             <div id="qrisShimmer" class="shimmer-box hidden h-[230px] w-[230px] rounded-xl"></div>
             <canvas id="qrisCanvas" width="230" height="230" class="h-auto max-w-full"></canvas>
           </div>
-          <p class="mt-2.5 text-center text-[11px] font-medium text-slate-500">
+          <p id="qrisSourceBadge" class="mt-2.5 text-center text-[11px] font-semibold text-slate-500">
             Standar EMVCo Indonesia (Tag 01=12 • CRC16 Valid)
           </p>
         </div>
@@ -520,7 +520,14 @@
         </div>
 
         <div>
-          <label for="simUrlInput" class="block text-xs font-semibold text-slate-700">Tempel URL hasil scan QR Meja (termasuk &amp;sync= / &amp;cfg=)</label>
+          <label for="simSyncUrlInput" class="block text-xs font-semibold text-slate-700">URL Cloud Sync Owner (Firebase RTDB)</label>
+          <input id="simSyncUrlInput" type="text"
+            placeholder="https://project-id-default-rtdb.asia-southeast1.firebasedatabase.app"
+            class="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-teal-600 focus:bg-white" />
+        </div>
+
+        <div>
+          <label for="simUrlInput" class="block text-xs font-semibold text-slate-700">Atau tempel URL lengkap hasil scan QR Meja</label>
           <input id="simUrlInput" type="text"
             placeholder="https://order.qrisdinamis.app/order?m=1&s=kedai-kopi&t=M01&k=AB12CD34&sync=https://..."
             class="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-teal-600 focus:bg-white" />
@@ -563,6 +570,46 @@
       // 1. DETERMINISTIC EMVCo TLV + CRC16-CCITT (FALSE) ENGINE (Matches Android)
       // =========================================================================
       const MAX_QRIS_AMOUNT = 10000000;
+      // Opsional: isi URL Firebase RTDB Anda di sini agar kunjungan langsung tanpa ?sync= otomatis terhubung ke Owner
+      const DEFAULT_SYNC_SERVER_URL = '';
+
+      function drawQrisMatrixToCanvas(canvas, payload) {
+        const ctx = canvas.getContext('2d');
+        const size = 240;
+        canvas.width = size;
+        canvas.height = size;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, size, size);
+
+        if (typeof window.qrcode !== 'function') {
+          ctx.fillStyle = '#0F172A';
+          ctx.font = '12px sans-serif';
+          ctx.fillText('Memuat encoder QR...', 50, 120);
+          return false;
+        }
+
+        try {
+          const qr = window.qrcode(0, 'M');
+          qr.addData(payload, 'Byte');
+          qr.make();
+          const count = qr.getModuleCount();
+          const quiet = 12;
+          const cell = (size - quiet * 2) / count;
+          ctx.fillStyle = '#0F172A';
+          for (let r = 0; r < count; r++) {
+            for (let c = 0; c < count; c++) {
+              if (qr.isDark(r, c)) {
+                const x = quiet + c * cell;
+                const y = quiet + r * cell;
+                ctx.fillRect(x, y, Math.ceil(cell), Math.ceil(cell));
+              }
+            }
+          }
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
 
       function crc16CcittFalse(str) {
         let crc = 0xFFFF;
@@ -848,7 +895,7 @@
               renderAll();
             }
           } catch (_) {}
-        }, 4000);
+        }, 3000);
       }
 
       function parseTableParamsFromUrl(urlString) {
@@ -865,14 +912,22 @@
           if (s) state.merchantName = slugToTitle(s);
           if (t) state.tableCode = t.toUpperCase();
           if (k) state.token = k.toUpperCase();
+          let savedSync = '';
+          try { savedSync = localStorage.getItem('qris_owner_sync_url') || ''; } catch (_) {}
+          const fallbackSync = (DEFAULT_SYNC_SERVER_URL || savedSync).trim().replace(/\/+$/, '');
+
           state.syncServerUrl = '';
           state.syncMode = 'LOCAL';
           if (sync && sync.startsWith('https://')) {
             state.syncServerUrl = sync.replace(/\/+$/, '');
             state.syncMode = 'CLOUD';
+            try { localStorage.setItem('qris_owner_sync_url', state.syncServerUrl); } catch (_) {}
           } else if (cfg) {
             const decoded = decodeBase64UrlJson(cfg);
             applyEmbeddedCatalog(decoded);
+          } else if (fallbackSync.startsWith('https://')) {
+            state.syncServerUrl = fallbackSync;
+            state.syncMode = 'CLOUD';
           }
           return Boolean(t || s || sync || cfg);
         } catch (_) {
@@ -1327,26 +1382,23 @@
         canvas.classList.add('hidden');
         canvas.classList.remove('qr-scale-in');
 
-        setTimeout(() => {
-          if (window.QRCode && typeof window.QRCode.toCanvas === 'function') {
-            window.QRCode.toCanvas(canvas, order.qrisPayload, {
-              width: 230,
-              margin: 1,
-              color: { dark: '#0F172A', light: '#FFFFFF' },
-              errorCorrectionLevel: 'M',
-            });
+        const srcBadge = document.getElementById('qrisSourceBadge');
+        if (srcBadge) {
+          if (state.rawStaticQris) {
+            srcBadge.textContent = 'QRIS Resmi ' + state.merchantName + ' • Nominal Terkunci';
+            srcBadge.className = 'mt-2.5 text-center text-[11px] font-semibold text-emerald-700';
           } else {
-            const ctx = canvas.getContext('2d');
-            ctx.fillStyle = '#FFFFFF';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.fillStyle = '#0F172A';
-            ctx.font = '12px sans-serif';
-            ctx.fillText('QRIS Payload Siap (Salin Kode)', 18, 115);
+            srcBadge.textContent = 'QRIS Demo • Hubungkan Cloud Sync Owner untuk QRIS asli';
+            srcBadge.className = 'mt-2.5 text-center text-[11px] font-semibold text-amber-700';
           }
+        }
+
+        setTimeout(() => {
+          drawQrisMatrixToCanvas(canvas, order.qrisPayload);
           shimmer.classList.add('hidden');
           canvas.classList.remove('hidden');
           canvas.classList.add('qr-scale-in');
-        }, 120);
+        }, 100);
 
         // Start 5-minute countdown
         clearInterval(state.countdownTimer);
@@ -1397,11 +1449,13 @@
 
         order.status = 'PAID';
         order.paidAt = Date.now();
+        order.paymentChannel = state.rawStaticQris ? 'QRIS Dinamis (Lunas)' : 'QRIS Simulasi (Lunas)';
         order.kitchenStepIndex = 0;
         saveOrdersToStorage();
+        pushOrderToCloud(order);
         showSuccessReceiptView(order);
         renderAll();
-        showToast('Pembayaran diterima. Pesanan diteruskan ke dapur.');
+        showToast('Pembayaran diterima. Informasi pesanan & pembayaran dikirim ke Owner.');
       }
 
       // =========================================================================
@@ -1656,6 +1710,8 @@
 
       // Table QR Simulator Modal
       document.getElementById('btnSimulateTable').addEventListener('click', () => {
+        const syncEl = document.getElementById('simSyncUrlInput');
+        if (syncEl) syncEl.value = state.syncServerUrl || '';
         document.getElementById('simUrlInput').value =
           'https://order.qrisdinamis.app/order?m=' + state.merchantId +
           '&s=' + state.merchantName.toLowerCase().replace(/[^a-z0-9]+/g, '-') +
@@ -1687,7 +1743,19 @@
       });
 
       document.getElementById('btnApplySimUrl').addEventListener('click', () => {
+        const directSync = (document.getElementById('simSyncUrlInput')?.value || '').trim().replace(/\/+$/, '');
         const raw = document.getElementById('simUrlInput').value.trim();
+        if (directSync.startsWith('https://')) {
+          state.syncServerUrl = directSync;
+          state.syncMode = 'CLOUD';
+          try { localStorage.setItem('qris_owner_sync_url', directSync); } catch (_) {}
+          const m = document.getElementById('tableSimModal');
+          m.classList.add('hidden');
+          m.classList.remove('flex');
+          syncCatalogFromCloud();
+          renderAll();
+          return;
+        }
         if (parseTableParamsFromUrl(raw)) {
           loadOrdersFromStorage();
           if (state.syncMode === 'CLOUD') syncCatalogFromCloud();
@@ -1697,7 +1765,7 @@
           renderAll();
           showToast('Meja ' + state.tableCode + ' berhasil dimuat dari URL QR.');
         } else {
-          showToast('Format URL QR meja tidak valid.');
+          showToast('Masukkan URL Cloud Sync (https://...) atau URL QR meja yang valid.');
         }
       });
 
